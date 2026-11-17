@@ -51,12 +51,14 @@ const cacheDuration = 30;  // days
 const updateInterval = 30;  // minutes
 
 // fallback map tile version
-const fallbackVersion = 1008;
+const fallbackVersion = 1016;
 
 ////////////////////////////////////////////////////////////////////////////////
 
 const radians = d => d * (Math.PI / 180);
 const degrees = r => r * (180 / Math.PI);
+
+const millisecondsInADay = 1000 * 60 * 60 * 24;
 
 class TileCoords {
     constructor(x, y, z) {
@@ -111,7 +113,7 @@ class GeoPoint {
     }
 
     googleMapsUrlAt(zoom) {
-        return `https://www.google.com/maps/@${geoPoint.lat},${geoPoint.lon},${zoom}z`;
+        return `https://www.google.com/maps/@${this.lat},${this.lon},${zoom}z`;
     }
 }
 
@@ -180,6 +182,17 @@ class Cache {
             return;
         }
 
+        // purge at most once per day (scanning the whole cache on every widget
+        // refresh is slow, especially in icloud mode)
+        const lastPurgePath = this.fm.joinPath(this.cachePath, "last-purge.txt");
+        if (this.fm.fileExists(lastPurgePath)) {
+            const lastPurge = this.fm.modificationDate(lastPurgePath);
+            if (lastPurge && (new Date()) - lastPurge < millisecondsInADay) {
+                return;
+            }
+        }
+        this.fm.writeString(lastPurgePath, (new Date()).toISOString());
+
         const allFilenames = this.fm.listContents(this.cachePath);
         const tileFilenames = allFilenames.filter(n => n.endsWith(".jpg"));
 
@@ -188,7 +201,7 @@ class Cache {
             if (this.fm.isFileStoredIniCloud(path)) await this.fm.downloadFileFromiCloud(path);
             const modifiedAt = this.fm.modificationDate(path);
 
-            if ((new Date()) - modifiedAt > (1000 * 60 * 60 * 24 * expirationDays)) {
+            if ((new Date()) - modifiedAt > (millisecondsInADay * expirationDays)) {
                 this.fm.remove(path);
             }
         }
@@ -209,11 +222,14 @@ class Cache {
                 throw "file does not exist";
             }
 
-            // refresh modification date (note that this causes unnecessary
-            // traffic when keeping the cache in icloud) - this is the closest
-            // we can get to "touch"
-            const tileData = this.fm.read(path);
-            this.fm.write(path, tileData);
+            // refresh modification date (this is the closest we can get to
+            // "touch") – but only if it hasn't been refreshed in a day, since
+            // rewriting every tile on every run is slow, especially in icloud
+            const modifiedAt = this.fm.modificationDate(path);
+            if (!modifiedAt || (new Date()) - modifiedAt > millisecondsInADay) {
+                const tileData = this.fm.read(path);
+                this.fm.write(path, tileData);
+            }
 
             // return image
             const tile = this.fm.readImage(path);
@@ -283,7 +299,7 @@ class Cache {
             }
 
             const modifiedAt = this.fm.modificationDate(path);
-            return (new Date() - modifiedAt) / (1000 * 60 * 60 * 24);
+            return (new Date() - modifiedAt) / millisecondsInADay;
         } catch (error) {
 
             // on errors, return a ridiculous number of days to indicate that
@@ -379,12 +395,21 @@ class TileLoader {
     async download(tileCoords) {
         const req = await new Request(this.url(tileCoords));
 
-        // load image, throwing an error on anything but success and "not found"
+        // load image, throwing an error on anything but success (including
+        // "not found", which happens when there's no imagery at this zoom
+        // level – throwing makes the caller retry at a lower zoom level)
         const tileData = await req.load();
         const status = req.response.statusCode;
-        if (status != 200 && status != 404) {
+        if (status != 200) {
             const response = tileData.toRawString();
-            throw `unexpected status code ${status}, response: ${response}`;
+            throw `unexpected status code ${status} for tile ${this.url(tileCoords)}, response: ${response}`;
+        }
+
+        // make sure the response is actually a decodable image before caching
+        // it (otherwise a null image would later be passed to drawImageInRect)
+        const tile = Image.fromData(tileData);
+        if (!tile) {
+            throw `couldn't decode tile ${this.url(tileCoords)}`;
         }
 
         // cache original jpeg data (if the image object was cached instead,
@@ -393,7 +418,6 @@ class TileLoader {
         this.cache.writeTile(tileCoords, this.version, tileData);
 
         // return tile as image object
-        const tile = Image.fromData(tileData);
         return tile;
     }
 
@@ -436,7 +460,10 @@ if (config.widgetFamily == "medium") {
 let cache = new Cache(cacheLocation, "location-location-location-cache");
 await cache.purgeTilesOlderThanDays(cacheDuration);
 
-//await cache.consoleLogCacheStats();
+// log cache stats (only when running in the app)
+if (!config.runsInWidget) {
+    await cache.consoleLogCacheStats();
+}
 
 let tileLoader = new TileLoader(cache);
 await tileLoader.determineCurrentVersion();
@@ -447,24 +474,27 @@ if (!worldMapAlreadyCached) {
     try {
         let ctx = new DrawContext();
         ctx.size = new Size(horizontalTiles * 256, verticalTiles * 256);
-        const xCoords = Array.from({length: horizontalTiles}, (_, i) => i);
-        const yCoords = Array.from({length: verticalTiles}, (_, i) => i);
-        for (x of xCoords) {
-            for (y of yCoords) {
-                let tileCoordsX = x;
-                if (widgetType == "medium") {
-
-                    // for the wide widget, the world map is shown twice next to
-                    // each other – it's prettier if the main one is centered
-                    // and the second one is half-on-the-left, half-on-the-right
-                    tileCoordsX = (x + 1) % 2;
-                }
-
-                const tileCoords = new TileCoords(tileCoordsX, y, verticalTiles / 2);
-                const tileImage = await tileLoader.download(tileCoords);
-                ctx.drawImageInRect(tileImage, new Rect(x * 256, y * 256, 256, 256));
+        const positions = [];
+        for (let x = 0; x < horizontalTiles; x++) {
+            for (let y = 0; y < verticalTiles; y++) {
+                positions.push([x, y]);
             }
         }
+        const tileImages = await Promise.all(positions.map(([x, y]) => {
+            let tileCoordsX = x;
+            if (widgetType == "medium") {
+
+                // for the wide widget, the world map is shown twice next to
+                // each other – it's prettier if the main one is centered and
+                // the second one is half-on-the-left, half-on-the-right
+                tileCoordsX = (x + 1) % 2;
+            }
+
+            return tileLoader.download(new TileCoords(tileCoordsX, y, verticalTiles / 2));
+        }));
+        positions.forEach(([x, y], i) => {
+            ctx.drawImageInRect(tileImages[i], new Rect(x * 256, y * 256, 256, 256));
+        });
         const worldMap = ctx.getImage();
         cache.writeWorldMap(widgetType, worldMap);
     } catch (error) {
@@ -479,6 +509,12 @@ if (!worldMapAlreadyCached) {
 let location = null;
 let locationFromCache = false;
 try {
+
+    // the default ("best") accuracy can take several seconds to resolve, which
+    // contributes to widget timeouts, but ten meters is plenty for this purpose
+    // https://docs.scriptable.app/location/#setaccuracytotenmeters
+    Location.setAccuracyToTenMeters();
+
     location = await Location.current();
     if (!location || Object.keys(location).length == 0) {
         throw "couldn't retrieve location or location is an empty object";
@@ -555,12 +591,10 @@ while (zoom > 8) {
     // finally, before actually loading 'em, reset the list of tiles
     tiles = [];
 
-    // try loading the map tiles (can make this faster with promise.all, but eh)
+    // try loading the map tiles in parallel (order is preserved by
+    // promise.all)
     try {
-        for (coords of gridTileCoords) {
-            let tile = await tileLoader.load(coords);
-            tiles.push(tile);
-        }
+        tiles = await Promise.all(gridTileCoords.map(coords => tileLoader.load(coords)));
 
         // break out of the loop if all tiles have loaded successfully
         mapLoadingSuccessful = true;
