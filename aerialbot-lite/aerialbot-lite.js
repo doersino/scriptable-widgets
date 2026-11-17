@@ -9,8 +9,8 @@
 // - It displays a random map tile (at a random zoom level and from a random CDN
 //   server) from Google Maps. Tapping on the widget will open Google Maps
 //   (either in-browser or the app if installed) at the presented location.
-// - The "version" variable below needs to be updated every year or two – just
-//   increase it by 20 or so and see if things work again.
+// - The "fallbackVersion" variable below needs to be updated every year or two,
+//   just increase it by 20 or so and see if things work again.
 // - Note that this script directly accesses map tiles that are supposed to be
 //   accessed through an API, so it could break at any point.
 // - Based on ærialbot, see https://github.com/doersino/aerialbot, and this
@@ -21,7 +21,101 @@
 const showCoordinates = true;
 
 // update this occasionally
-const version = 1012;
+const fallbackVersion = 1016;
+
+////////////////////////////////////////////////////////////////////////////////
+
+// version caching class – taken from location-location-location, see
+// https://github.com/doersino/scriptable-widgets/tree/main/location-location-location
+class Cache {
+    constructor() {
+        this.fm = FileManager.local();
+        this.cachePath = this.fm.joinPath(this.fm.cacheDirectory(), "aerialbot-lite-cache");
+
+        if (!this.fm.fileExists(this.cachePath)) {
+            this.fm.createDirectory(this.cachePath);
+        }
+    }
+
+    async readVersion() {
+        try {
+            const path = this.fm.joinPath(this.cachePath, "version.txt");
+
+            // immediately exit if the file isn't found
+            if (!this.fm.fileExists(path)) {
+                throw "file does not exist";
+            }
+
+            const version = parseInt(this.fm.readString(path));
+            return version;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    writeVersion(version) {
+        const path = this.fm.joinPath(this.cachePath, "version.txt");
+        this.fm.writeString(path, version.toString());
+    }
+
+    async daysSinceVersionDetermined() {
+        try {
+            const path = this.fm.joinPath(this.cachePath, "version.txt");
+
+            if (!this.fm.fileExists(path)) {
+                throw "file does not exist";
+            }
+
+            const modifiedAt = this.fm.modificationDate(path);
+            return (new Date() - modifiedAt) / (1000 * 60 * 60 * 24);
+        } catch (error) {
+
+            // on errors, return a ridiculous number of days to indicate that
+            // the caller should probably check for a new version
+            return 9999;
+        }
+        return false;
+    }
+}
+
+// determine current version either from cache, or from web, or use default
+async function determineCurrentVersion(cache) {
+
+    // try to read it from cache first
+    const cachedVersion = await cache.readVersion();
+    const daysSinceVersionDetermined = await cache.daysSinceVersionDetermined();
+    if (cachedVersion && daysSinceVersionDetermined < 7) {
+        return cachedVersion;
+    } else {
+
+        // if it's not in there (or older than a week), try extracting it
+        // from the Google Maps API
+        try {
+            const req = await new Request("https://maps.googleapis.com/maps/api/js");
+            const code = await req.loadString();
+            const found = code.match(/khms0\.googleapis\.com\/kh\?v=([0-9]+)/);
+            const version = parseInt(found[1]);
+            if (version && version > 900) {
+                cache.writeVersion(version);
+                return version;
+            }
+        } catch (error) {
+            if (cachedVersion) {
+
+                // on errors, return the old cached version (probably still
+                // better than the hardcoded fallback)
+                return cachedVersion;
+            } else {
+
+                // if everything else has failed, use the fallback
+                return fallbackVersion;
+            }
+        }
+    }
+}
+
+const versionCache = new Cache();
+const version = await determineCurrentVersion(versionCache);
 
 ////////////////////////////////////////////////////////////////////////////////
 
